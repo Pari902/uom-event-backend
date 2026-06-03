@@ -3,8 +3,8 @@ const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
 
 // Generate JWT token
-const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET, {
+const generateToken = (user) => {
+  return jwt.sign({ id: user.user_id, user_type: user.user_type }, process.env.JWT_SECRET, {
     expiresIn: process.env.JWT_EXPIRE
   });
 };
@@ -14,12 +14,12 @@ const generateToken = (id) => {
 // @access  Public
 const register = async (req, res) => {
   try {
-    const { 
-      email, 
-      password, 
-      firstName, 
-      lastName, 
-      phoneNumber, 
+    const {
+      email,
+      password,
+      firstName,
+      lastName,
+      phoneNumber,
       userType,
       // Student specific
       indexNumber,
@@ -33,17 +33,17 @@ const register = async (req, res) => {
 
     // Validation
     if (!email || !password || !firstName || !lastName || !userType) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Please provide all required fields' 
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide all required fields'
       });
     }
 
     // Check if email format is correct (@uom.lk)
     if (!email.endsWith('@uom.lk')) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Only UoM email addresses are allowed (@uom.lk)' 
+      return res.status(400).json({
+        success: false,
+        message: 'Only UoM email addresses are allowed (@uom.lk)'
       });
     }
 
@@ -54,15 +54,18 @@ const register = async (req, res) => {
     );
 
     if (existingUser.rows.length > 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Email already registered' 
+      return res.status(400).json({
+        success: false,
+        message: 'Email already registered'
       });
     }
 
     // Hash password
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
+
+    // Determine initial status based on user type
+    const initialStatus = userType === 'Organizer' ? 'Pending' : 'Active';
 
     // Begin transaction
     await pool.query('BEGIN');
@@ -72,7 +75,7 @@ const register = async (req, res) => {
       const userResult = await pool.query(
         `INSERT INTO "User" (email, password_hash, first_name, last_name, phone_number, user_type, status)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING user_id, email, first_name, last_name, user_type, status`,
-        [email, passwordHash, firstName, lastName, phoneNumber, userType, 'Active']
+        [email, passwordHash, firstName, lastName, phoneNumber, userType, initialStatus]
       );
 
       const user = userResult.rows[0];
@@ -98,13 +101,39 @@ const register = async (req, res) => {
            VALUES ($1, $2, $3, $4)`,
           [user.user_id, organizationType, departmentId || null, 'Pending']
         );
+      } else if (userType === 'VenueManager') {
+        await pool.query(
+          'INSERT INTO VenueManager (user_id) VALUES ($1)',
+          [user.user_id]
+        );
+      } else if (userType === 'Treasurer') {
+        if (!facultyId) {
+          throw new Error('Treasurer registration requires faculty selection');
+        }
+        await pool.query(
+          'INSERT INTO Treasurer (user_id, faculty_id) VALUES ($1, $2)',
+          [user.user_id, facultyId]
+        );
+      } else if (userType === 'Dean') {
+        if (!facultyId) {
+          throw new Error('Dean registration requires faculty selection');
+        }
+        await pool.query(
+          'INSERT INTO Dean (user_id, faculty_id) VALUES ($1, $2)',
+          [user.user_id, facultyId]
+        );
+      } else if (userType === 'ViceChancellor') {
+        await pool.query(
+          'INSERT INTO ViceChancellor (user_id) VALUES ($1)',
+          [user.user_id]
+        );
       }
 
       // Commit transaction
       await pool.query('COMMIT');
 
       // Generate token
-      const token = generateToken(user.user_id);
+      const token = generateToken(user);
 
       res.status(201).json({
         success: true,
@@ -121,9 +150,9 @@ const register = async (req, res) => {
     }
   } catch (error) {
     console.error('Register error:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: error.message || 'Error registering user' 
+    res.status(500).json({
+      success: false,
+      message: error.message || 'Error registering user'
     });
   }
 };
@@ -137,9 +166,9 @@ const login = async (req, res) => {
 
     // Validation
     if (!email || !password) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Please provide email and password' 
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide email and password'
       });
     }
 
@@ -150,9 +179,9 @@ const login = async (req, res) => {
     );
 
     if (result.rows.length === 0) {
-      return res.status(401).json({ 
-        success: false, 
-        message: 'Invalid credentials' 
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid credentials'
       });
     }
 
@@ -160,9 +189,30 @@ const login = async (req, res) => {
 
     // Check if user is active
     if (user.status !== 'Active') {
-      return res.status(401).json({ 
-        success: false, 
-        message: 'Account is not active. Please contact administrator.' 
+      if (user.user_type === 'Organizer') {
+        const orgResult = await pool.query(
+          'SELECT approval_status, rejection_reason FROM Organizer WHERE user_id = $1',
+          [user.user_id]
+        );
+        if (orgResult.rows.length > 0) {
+          const org = orgResult.rows[0];
+          if (org.approval_status === 'Rejected') {
+            return res.status(401).json({
+              success: false,
+              message: `Your organizer registration was rejected. Reason: ${org.rejection_reason || 'No reason provided.'}`
+            });
+          }
+          if (org.approval_status === 'Pending') {
+            return res.status(401).json({
+              success: false,
+              message: 'Your registration request is pending admin approval.'
+            });
+          }
+        }
+      }
+      return res.status(401).json({
+        success: false,
+        message: 'Account is not active. Please contact administrator.'
       });
     }
 
@@ -170,9 +220,9 @@ const login = async (req, res) => {
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
 
     if (!isPasswordValid) {
-      return res.status(401).json({ 
-        success: false, 
-        message: 'Invalid credentials' 
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid credentials'
       });
     }
 
@@ -183,7 +233,7 @@ const login = async (req, res) => {
     );
 
     // Generate token
-    const token = generateToken(user.user_id);
+    const token = generateToken(user);
 
     // Remove password from response
     delete user.password_hash;
@@ -198,9 +248,9 @@ const login = async (req, res) => {
     });
   } catch (error) {
     console.error('Login error:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: 'Error logging in' 
+    res.status(500).json({
+      success: false,
+      message: 'Error logging in'
     });
   }
 };
@@ -229,10 +279,40 @@ const getMe = async (req, res) => {
       userData.studentInfo = studentData.rows[0];
     } else if (userType === 'Organizer') {
       const organizerData = await pool.query(
-        'SELECT * FROM Organizer WHERE user_id = $1',
+        `SELECT o.*, d.department_name 
+         FROM Organizer o
+         LEFT JOIN Department d ON o.department_id = d.department_id
+         WHERE o.user_id = $1`,
         [userId]
       );
       userData.organizerInfo = organizerData.rows[0];
+    } else if (userType === 'VenueManager') {
+      const venueManagerData = await pool.query(
+        'SELECT * FROM VenueManager WHERE user_id = $1',
+        [userId]
+      );
+      userData.venueManagerInfo = venueManagerData.rows[0];
+    } else if (userType === 'Treasurer') {
+      const treasurerData = await pool.query(
+        'SELECT * FROM Treasurer WHERE user_id = $1',
+        [userId]
+      );
+      userData.treasurerInfo = treasurerData.rows[0];
+    } else if (userType === 'Dean') {
+      const deanData = await pool.query(
+        `SELECT d.*, f.faculty_name 
+         FROM Dean d
+         LEFT JOIN Faculty f ON d.faculty_id = f.faculty_id
+         WHERE d.user_id = $1`,
+        [userId]
+      );
+      userData.deanInfo = deanData.rows[0];
+    } else if (userType === 'ViceChancellor') {
+      const vcData = await pool.query(
+        'SELECT * FROM ViceChancellor WHERE user_id = $1',
+        [userId]
+      );
+      userData.vcInfo = vcData.rows[0];
     }
 
     res.json({
@@ -241,9 +321,9 @@ const getMe = async (req, res) => {
     });
   } catch (error) {
     console.error('Get me error:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: 'Error fetching user data' 
+    res.status(500).json({
+      success: false,
+      message: 'Error fetching user data'
     });
   }
 };

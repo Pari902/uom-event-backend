@@ -59,19 +59,34 @@ const getPendingApprovals = async (req, res) => {
       `SELECT 
         a.*,
         e.event_id, e.event_name, e.description, e.event_category, e.event_type,
-        e.ticket_price, e.capacity, e.event_date, e.start_time, e.end_time,
+        e.ticket_price, e.capacity, e.event_date, e.start_time, e.end_time, e.bank_details as bank_details,
         v.venue_name,
         u.first_name || ' ' || u.last_name as organizer_name,
+        u.email as organizer_email,
+        u.phone_number as organizer_phone,
+        o.organization_type as organizer_type,
+        COALESCE(d.department_name, o.organization_type) as organizer_department,
         (SELECT COUNT(*) FROM Registration r WHERE r.event_id = e.event_id) as registration_count
       FROM Approval a
       JOIN Event e ON a.event_id = e.event_id
       JOIN Organizer o ON e.organizer_id = o.organizer_id
       JOIN "User" u ON o.user_id = u.user_id
       LEFT JOIN Venue v ON e.venue_id = v.venue_id
+      LEFT JOIN Department d ON o.department_id = d.department_id
       WHERE a.approver_type = $1 
         AND a.approval_level = $2 
-        AND a.approval_status = 'Pending'
-        AND e.status = 'Pending Approval'
+        AND a.approval_status IN ('Pending', 'Approved', 'Rejected')
+        AND e.status IN ('Pending Approval', 'Approved', 'Rejected')
+        AND (
+          a.approval_level = 1 
+          OR a.approval_status != 'Pending' 
+          OR EXISTS (
+            SELECT 1 FROM Approval prev 
+            WHERE prev.event_id = a.event_id 
+              AND prev.approval_level = a.approval_level - 1 
+              AND prev.approval_status = 'Approved'
+          )
+        )
       ORDER BY a.approval_id ASC`,
       [approverType, approvalLevel]
     );
@@ -80,7 +95,7 @@ const getPendingApprovals = async (req, res) => {
     const eventsWithChain = await Promise.all(
       result.rows.map(async (event) => {
         const prevApprovals = await pool.query(
-          `SELECT approval_level, approver_type, approval_status, approval_date, comments
+          `SELECT approval_level, approver_type, approval_status, approval_date, comments, rejection_reason
            FROM Approval
            WHERE event_id = $1 AND approval_level < $2
            ORDER BY approval_level ASC`,
@@ -159,6 +174,14 @@ const approveEvent = async (req, res) => {
          WHERE approval_id = $3`,
         [approverId, comments || null, approvalId]
       );
+
+      // If Venue Manager approval (level 1), update VenueBooking status to Approved immediately
+      if (approval.approval_level === 1) {
+        await pool.query(
+          `UPDATE VenueBooking SET status = 'Approved' WHERE event_id = $1`,
+          [approval.event_id]
+        );
+      }
 
       // Check if final approval
       const maxLevelResult = await pool.query(
@@ -253,6 +276,18 @@ const rejectEvent = async (req, res) => {
          WHERE approval_id = $3`,
         [approverId, rejectionReason, approvalId]
       );
+
+      // If it is a Venue Manager rejection (level 1), also reject all other pending approvals in the chain
+      if (approval.approval_level === 1) {
+        await pool.query(
+          `UPDATE Approval SET 
+            approval_status = 'Rejected',
+            approval_date = CURRENT_TIMESTAMP,
+            rejection_reason = 'Rejected at Venue Manager stage'
+           WHERE event_id = $1 AND approval_level > 1`,
+          [approval.event_id]
+        );
+      }
 
       // Update event to Rejected
       await pool.query(
