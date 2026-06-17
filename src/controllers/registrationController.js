@@ -200,7 +200,7 @@ const registerPaidEvent = async (req, res) => {
       const registration = regResult.rows[0];
 
       // Create payment record
-      const bankSlipUrl = `/uploads/bankSlips/${bankSlipFile.filename}`;
+      const bankSlipUrl = bankSlipFile.path;
 
       await pool.query(
         `INSERT INTO Payment (registration_id, student_id, event_id, amount, bank_slip_url, transaction_reference, verification_status)
@@ -252,12 +252,15 @@ const getMyRegistrations = async (req, res) => {
         p.verification_status as payment_verification,
         p.rejection_reason,
         p.bank_slip_url,
-        q.qr_code_data
+        q.qr_code_data,
+        a.check_in_time,
+        CASE WHEN a.attendance_id IS NOT NULL THEN TRUE ELSE FALSE END as attended
       FROM Registration r
       JOIN Event e ON r.event_id = e.event_id
       LEFT JOIN Venue v ON e.venue_id = v.venue_id
       LEFT JOIN Payment p ON r.registration_id = p.registration_id
       LEFT JOIN QRCode q ON r.registration_id = q.registration_id
+      LEFT JOIN Attendance a ON r.event_id = a.event_id AND r.student_id = a.student_id
       WHERE r.student_id = $1
       ORDER BY e.event_date DESC`,
       [studentResult.rows[0].student_id]
@@ -299,8 +302,8 @@ const getPendingPayments = async (req, res) => {
       JOIN Event e ON p.event_id = e.event_id
       JOIN Student s ON p.student_id = s.student_id
       JOIN "User" u ON s.user_id = u.user_id
-      WHERE e.organizer_id = $1 AND p.verification_status = 'Pending'
-      ORDER BY p.payment_date ASC`,
+      WHERE e.organizer_id = $1
+      ORDER BY p.payment_date DESC`,
       [organizerResult.rows[0].organizer_id]
     );
 
@@ -490,7 +493,7 @@ const reuploadBankSlip = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Registration not found' });
     }
 
-    const bankSlipUrl = `/uploads/bankSlips/${bankSlipFile.filename}`;
+    const bankSlipUrl = bankSlipFile.path;
 
     // BEGIN TRANSACTION
     await pool.query('BEGIN');

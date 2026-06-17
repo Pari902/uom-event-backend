@@ -239,7 +239,9 @@ const getMyEvents = async (req, res) => {
       `SELECT 
         e.*,
         v.venue_name,
-        (SELECT COUNT(*) FROM Registration r WHERE r.event_id = e.event_id) as registered_count
+        (SELECT COUNT(*) FROM Registration r WHERE r.event_id = e.event_id AND r.registration_status = 'Confirmed') as registered_count,
+        (SELECT COUNT(*) FROM Attendance a WHERE a.event_id = e.event_id) as checked_in_count,
+        COALESCE((SELECT SUM(amount) FROM Payment p WHERE p.event_id = e.event_id AND p.verification_status = 'Verified'), 0) as total_collection
       FROM Event e
       LEFT JOIN Venue v ON e.venue_id = v.venue_id
       WHERE e.organizer_id = $1

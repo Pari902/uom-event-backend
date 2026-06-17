@@ -66,13 +66,15 @@ const getPendingApprovals = async (req, res) => {
         u.phone_number as organizer_phone,
         o.organization_type as organizer_type,
         COALESCE(d.department_name, o.organization_type) as organizer_department,
-        (SELECT COUNT(*) FROM Registration r WHERE r.event_id = e.event_id) as registration_count
+        (SELECT COUNT(*) FROM Registration r WHERE r.event_id = e.event_id) as registration_count,
+        vb.status as booking_status
       FROM Approval a
       JOIN Event e ON a.event_id = e.event_id
       JOIN Organizer o ON e.organizer_id = o.organizer_id
       JOIN "User" u ON o.user_id = u.user_id
       LEFT JOIN Venue v ON e.venue_id = v.venue_id
       LEFT JOIN Department d ON o.department_id = d.department_id
+      LEFT JOIN VenueBooking vb ON e.event_id = vb.event_id
       WHERE a.approver_type = $1 
         AND a.approval_level = $2 
         AND a.approval_status IN ('Pending', 'Approved', 'Rejected')
@@ -102,7 +104,19 @@ const getPendingApprovals = async (req, res) => {
           [event.event_id, approvalLevel]
         );
 
-        return { ...event, previousApprovals: prevApprovals.rows };
+        const fullChain = await pool.query(
+          `SELECT approval_level, approver_type, approval_status, approval_date, comments, rejection_reason
+           FROM Approval
+           WHERE event_id = $1
+           ORDER BY approval_level ASC`,
+          [event.event_id]
+        );
+
+        return { 
+          ...event, 
+          previousApprovals: prevApprovals.rows,
+          approvalChain: fullChain.rows
+        };
       })
     );
 
@@ -277,17 +291,15 @@ const rejectEvent = async (req, res) => {
         [approverId, rejectionReason, approvalId]
       );
 
-      // If it is a Venue Manager rejection (level 1), also reject all other pending approvals in the chain
-      if (approval.approval_level === 1) {
-        await pool.query(
-          `UPDATE Approval SET 
-            approval_status = 'Rejected',
-            approval_date = CURRENT_TIMESTAMP,
-            rejection_reason = 'Rejected at Venue Manager stage'
-           WHERE event_id = $1 AND approval_level > 1`,
-          [approval.event_id]
-        );
-      }
+      // Reject all subsequent pending approvals in the chain
+      await pool.query(
+        `UPDATE Approval SET 
+          approval_status = 'Rejected',
+          approval_date = CURRENT_TIMESTAMP,
+          rejection_reason = $1
+         WHERE event_id = $2 AND approval_level > $3 AND approval_status = 'Pending'`,
+        [`Rejected at ${userType} stage`, approval.event_id, approval.approval_level]
+      );
 
       // Update event to Rejected
       await pool.query(
@@ -340,9 +352,136 @@ const getEventApprovalStatus = async (req, res) => {
   }
 };
 
+// @desc    Check venue availability for automated system recommendation
+// @route   GET /api/approvals/check-availability/:eventId
+// @access  Private (VenueManager)
+const checkVenueAvailability = async (req, res) => {
+  try {
+    const { eventId } = req.params;
+
+    // 1. Get event details
+    const eventResult = await pool.query(
+      `SELECT event_id, event_name, venue_id, event_date, start_time, end_time FROM Event WHERE event_id = $1`,
+      [eventId]
+    );
+
+    if (eventResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Event not found' });
+    }
+
+    const event = eventResult.rows[0];
+
+    if (!event.venue_id) {
+      return res.json({
+        success: true,
+        available: false,
+        reason: 'No venue assigned',
+        details: 'This event does not have a venue assigned.'
+      });
+    }
+
+    // 2. Get venue details
+    const venueResult = await pool.query(
+      `SELECT venue_name, status FROM Venue WHERE venue_id = $1`,
+      [event.venue_id]
+    );
+
+    if (venueResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Venue not found' });
+    }
+
+    const venue = venueResult.rows[0];
+
+    // Check if venue is generally/manually set to Unavailable
+    if (venue.status === 'Unavailable') {
+      // Check if there is a specific block on this event's date first (to give a better reason)
+      const blockedResult = await pool.query(
+        `SELECT reason FROM BlockedVenueDates 
+         WHERE venue_id = $1 
+           AND start_date <= $2 
+           AND end_date >= $2`,
+        [event.venue_id, event.event_date]
+      );
+
+      if (blockedResult.rows.length > 0) {
+        return res.json({
+          success: true,
+          available: false,
+          reason: 'Maintenance Block',
+          details: `Venue is blocked for maintenance: ${blockedResult.rows[0].reason}`
+        });
+      }
+
+      // Otherwise, generic unavailable status
+      return res.json({
+        success: true,
+        available: false,
+        reason: 'Venue Unavailable',
+        details: 'Venue is currently set as Unavailable.'
+      });
+    }
+
+    // 3. Check specific maintenance blocks for the event's date
+    const blockedResult = await pool.query(
+      `SELECT reason FROM BlockedVenueDates 
+       WHERE venue_id = $1 
+         AND start_date <= $2 
+         AND end_date >= $2`,
+      [event.venue_id, event.event_date]
+    );
+
+    if (blockedResult.rows.length > 0) {
+      return res.json({
+        success: true,
+        available: false,
+        reason: 'Maintenance Block',
+        details: `Venue is blocked for maintenance: ${blockedResult.rows[0].reason}`
+      });
+    }
+
+    // 4. Check overlapping approved bookings
+    const overlapResult = await pool.query(
+      `SELECT vb.booking_id, vb.event_id, vb.start_time, vb.end_time, e.event_name 
+       FROM VenueBooking vb
+       JOIN Event e ON vb.event_id = e.event_id
+       WHERE vb.venue_id = $1 
+         AND vb.booking_date = $2 
+         AND vb.status = 'Approved'
+         AND vb.event_id != $3
+         AND vb.start_time < $4
+         AND vb.end_time > $5`,
+      [event.venue_id, event.event_date, event.event_id, event.end_time, event.start_time]
+    );
+
+    if (overlapResult.rows.length > 0) {
+      const conflict = overlapResult.rows[0];
+      const start = conflict.start_time.substring(0, 5);
+      const end = conflict.end_time.substring(0, 5);
+      return res.json({
+        success: true,
+        available: false,
+        reason: 'Already Booked',
+        details: `Already booked for event "${conflict.event_name}" (${start} - ${end})`
+      });
+    }
+
+    // No issues found
+    return res.json({
+      success: true,
+      available: true,
+      details: 'No conflicts or maintenance blocks detected.'
+    });
+
+  } catch (error) {
+    console.error('Check venue availability error:', error);
+    res.status(500).json({ success: false, message: 'Error checking venue availability' });
+  }
+};
+
 module.exports = {
   getPendingApprovals,
   approveEvent,
   rejectEvent,
-  getEventApprovalStatus
+  getEventApprovalStatus,
+  checkVenueAvailability
 };
